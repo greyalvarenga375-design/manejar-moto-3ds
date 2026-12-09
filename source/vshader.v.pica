@@ -1,0 +1,17 @@
+; Shader PICA200 para Nintendo 3DS
+.fvec proj[4]
+
+.out outpos position
+.out outclr color
+
+.alias inpos v0
+.alias inclr v1
+
+.proc main
+    dp4 outpos.x, proj[0], inpos
+    dp4 outpos.y, proj[1], inpos
+    dp4 outpos.z, proj[2], inpos
+    dp4 outpos.w, proj[3], inpos
+    mov outclr, inclr
+    end
+.end
