@@ -1,0 +1,26 @@
+name: Build Moto3DSRush CIA
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar .ELF y .CIA
+        run: |
+          mkdir -p build
+          picasso -o build/vshader.shbin source/vshader.v.pica
+          bin2s build/vshader.shbin > build/vshader_shbin.s
+          arm-none-eabi-as -march=armv6k -mtune=mpcore -mfloat-abi=hard build/vshader_shbin.s -o build/vshader_shbin.o
+          arm-none-eabi-gcc -O2 -Wall -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__ \
+            -I$DEVKITPRO/libctru/include -c source/main.c -o build/main.o
+          arm-none-eabi-gcc -specs=3dsx.specs -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft \
+            build/main.o build/vshader_shbin.o -L$DEVKITPRO/libctru/lib -lcitro3d -lctru -lm -o Moto3DSRush.elf
+          smdhtool --create "Moto 3DS Rush" "Juego 3D de Motos para Old 3DS" "3DS Studio" $DEVKITPRO/libctru/default_icon.png Moto3DSRush.smdh
+          makerom -f cia -o Moto3DSRush_Old3DS.cia -elf Moto3DSRush.elf -rsf cia.rsf -icon Moto3DSRush.smdh
+      - name: Subir .CIA listo para FBI
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moto3DSRush_Old3DS
+          path: Moto3DSRush_Old3DS.cia
