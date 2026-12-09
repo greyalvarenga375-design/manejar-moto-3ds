@@ -1,0 +1,214 @@
+#include <3ds.h>
+#include <citro3d.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+
+#define CLEAR_COLOR 0x7DD3FCFF
+
+#define DISPLAY_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+typedef struct {
+    float x, y, z;
+    u32 color;
+} Vertex;
+
+static DVLB_s* vshader_dvlb;
+static shaderProgram_s program;
+static int uLoc_projection;
+static C3D_Mtx projection;
+
+#define MAX_VERTS 4096
+static Vertex* vbo_data;
+static int vbo_count = 0;
+
+static void push_tri(float x1, float y1, float z1,
+                     float x2, float y2, float z2,
+                     float x3, float y3, float z3, u32 color) {
+    if (vbo_count + 3 >= MAX_VERTS) return;
+    vbo_data[vbo_count++] = (Vertex){ x1, y1, z1, color };
+    vbo_data[vbo_count++] = (Vertex){ x2, y2, z2, color };
+    vbo_data[vbo_count++] = (Vertex){ x3, y3, z3, color };
+}
+
+static void push_quad_xz(float cx, float y, float cz, float w, float d, u32 color) {
+    float hw = w * 0.5f, hd = d * 0.5f;
+    push_tri(cx - hw, y, cz - hd,  cx + hw, y, cz - hd,  cx + hw, y, cz + hd, color);
+    push_tri(cx - hw, y, cz - hd,  cx + hw, y, cz + hd,  cx - hw, y, cz + hd, color);
+}
+
+static void push_box(float cx, float cy, float cz, float w, float h, float d, u32 color) {
+    float hw = w * 0.5f, hh = h * 0.5f, hd = d * 0.5f;
+    u32 shadeTop = color;
+    u32 shadeSide = ((color & 0xFEFEFE00) >> 1) | 0x000000FF;
+    push_tri(cx - hw, cy + hh, cz - hd,  cx + hw, cy + hh, cz - hd,  cx + hw, cy + hh, cz + hd, shadeTop);
+    push_tri(cx - hw, cy + hh, cz - hd,  cx + hw, cy + hh, cz + hd,  cx - hw, cy + hh, cz + hd, shadeTop);
+    push_tri(cx - hw, cy - hh, cz + hd,  cx + hw, cy - hh, cz + hd,  cx + hw, cy + hh, cz + hd, color);
+    push_tri(cx - hw, cy - hh, cz + hd,  cx + hw, cy + hh, cz + hd,  cx - hw, cy + hh, cz + hd, color);
+    push_tri(cx - hw, cy - hh, cz - hd,  cx - hw, cy - hh, cz + hd,  cx - hw, cy + hh, cz + hd, shadeSide);
+    push_tri(cx - hw, cy - hh, cz - hd,  cx - hw, cy + hh, cz + hd,  cx - hw, cy + hh, cz - hd, shadeSide);
+    push_tri(cx + hw, cy - hh, cz + hd,  cx + hw, cy - hh, cz - hd,  cx + hw, cy + hh, cz - hd, shadeSide);
+    push_tri(cx + hw, cy - hh, cz + hd,  cx + hw, cy + hh, cz - hd,  cx + hw, cy + hh, cz + hd, shadeSide);
+}
+
+static void sceneInit(void) {
+    extern const u8 vshader_shbin[];
+    extern const u32 vshader_shbin_size;
+
+    vshader_dvlb = DVLB_ParseFile((u32*)vshader_shbin, vshader_shbin_size);
+    shaderProgramInit(&program);
+    shaderProgramSetVsh(&program, &vshader_dvlb->DVLE[0]);
+
+    uLoc_projection = shaderInstanceGetUniformLocation(program.vertexShader, "proj");
+
+    C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
+    AttrInfo_Init(attrInfo);
+    AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(attrInfo, 1, GPU_UNSIGNED_BYTE, 4);
+
+    vbo_data = (Vertex*)linearAlloc(MAX_VERTS * sizeof(Vertex));
+
+    C3D_BufInfo* bufInfo = C3D_GetBufInfo();
+    BufInfo_Init(bufInfo);
+    BufInfo_Add(bufInfo, vbo_data, sizeof(Vertex), 2, 0x10);
+
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+}
+
+int main(int argc, char* argv[]) {
+    gfxInitDefault();
+    gfxSet3D(true);
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    consoleInit(GFX_BOTTOM, NULL);
+
+    C3D_RenderTarget* targetLeft = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTarget* targetRight = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTargetSetOutput(targetLeft, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    C3D_RenderTargetSetOutput(targetRight, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+
+    sceneInit();
+
+    float playerX = 0.0f;
+    float speed = 0.0f;
+    float nitro = 100.0f;
+    float roadScroll = 0.0f;
+    int score = 0;
+
+    float carX[5] = { -3.5f, 0.0f, 3.5f, -2.0f, 2.5f };
+    float carZ[5] = { -35.0f, -65.0f, -95.0f, -125.0f, -155.0f };
+    u32 carCol[5] = { 0x3B82F6FF, 0xF97316FF, 0xA855F7FF, 0x10B981FF, 0xEAB308FF };
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kHeld = hidKeysHeld();
+        u32 kDown = hidKeysDown();
+        if (kDown & KEY_START) break;
+
+        circlePosition cpad;
+        hidCircleRead(&cpad);
+
+        float steer = 0.0f;
+        if (kHeld & KEY_LEFT) steer -= 1.0f;
+        if (kHeld & KEY_RIGHT) steer += 1.0f;
+        if (abs(cpad.dx) > 20) steer = (float)cpad.dx / 156.0f;
+
+        bool gas = (kHeld & (KEY_A | KEY_UP)) || (cpad.dy > 25);
+        bool brake = (kHeld & (KEY_B | KEY_DOWN)) || (cpad.dy < -25);
+        bool boost = (kHeld & (KEY_R | KEY_Y)) && nitro > 2.0f;
+
+        float maxSpd = boost ? 1.45f : (gas ? 0.95f : 0.25f);
+        if (gas || boost) speed += 0.025f;
+        else speed -= 0.015f;
+        if (brake) speed -= 0.04f;
+        if (speed < 0.0f) speed = 0.0f;
+        if (speed > maxSpd) speed = maxSpd;
+
+        if (boost) nitro -= 0.45f;
+        else if (nitro < 100.0f) nitro += 0.18f;
+
+        playerX += steer * (0.14f + speed * 0.08f);
+        if (playerX < -5.2f) playerX = -5.2f;
+        if (playerX > 5.2f) playerX = 5.2f;
+
+        roadScroll += speed * 1.4f;
+        if (roadScroll > 10.0f) roadScroll -= 10.0f;
+        score += (int)(speed * 10.0f);
+
+        vbo_count = 0;
+        push_quad_xz(0.0f, -0.02f, -70.0f, 90.0f, 160.0f, 0x15803DFF);
+        push_quad_xz(0.0f, 0.0f, -70.0f, 13.0f, 160.0f, 0x334155FF);
+        push_quad_xz(-6.2f, 0.01f, -70.0f, 0.35f, 160.0f, 0xF8FAFCFF);
+        push_quad_xz(6.2f, 0.01f, -70.0f, 0.35f, 160.0f, 0xF8FAFCFF);
+
+        for (int i = 0; i < 16; i++) {
+            float lz = -i * 10.0f + roadScroll;
+            push_quad_xz(0.0f, 0.02f, lz, 0.3f, 4.0f, 0xFACC15FF);
+        }
+
+        for (int i = 0; i < 5; i++) {
+            carZ[i] += speed * 1.15f;
+            if (carZ[i] > 6.0f) {
+                carZ[i] = -145.0f;
+                carX[i] = ((i * 3 - 4) % 5) * 1.8f;
+            }
+            if (fabsf(carZ[i] - (-2.5f)) < 2.2f && fabsf(carX[i] - playerX) < 1.3f) {
+                speed *= 0.6f;
+                playerX += (playerX >= carX[i]) ? 0.6f : -0.6f;
+            }
+            push_box(carX[i], 0.65f, carZ[i], 1.5f, 0.9f, 3.0f, carCol[i]);
+            push_box(carX[i], 1.25f, carZ[i], 1.2f, 0.5f, 1.4f, 0x0F172AFF);
+        }
+
+        push_box(playerX, 0.55f, -3.2f, 0.55f, 0.55f, 1.8f, 0xEF4444FF);
+        push_box(playerX, 1.15f, -3.1f, 0.45f, 0.65f, 0.45f, 0xF8FAFCFF);
+
+        printf("\x1b[2;2H===============================");
+        printf("\x1b[3;2H  MOTO 3DS RUSH - OLD 3DS 3D   ");
+        printf("\x1b[4;2H===============================");
+        printf("\x1b[6;2HVelocidad: %3d KM/H            ", (int)(speed * 210.0f));
+        printf("\x1b[8;2HNitro:     %3d %%              ", (int)nitro);
+        printf("\x1b[10;2HPuntos:    %06d              ", score);
+        printf("\x1b[13;2H[A / Circle Pad] Acelerar      ");
+        printf("\x1b[14;2H[R / Y]          Turbo Nitro   ");
+        printf("\x1b[15;2H[START]          Salir         ");
+
+        float slider = osGet3DSliderState();
+        float iod = slider * 0.14f;
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+
+        C3D_RenderTargetClear(targetLeft, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
+        C3D_FrameDrawOn(targetLeft);
+        C3D_BindProgram(&program);
+        Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(65.0f), C3D_AspectRatioTop, 0.1f, 180.0f, -iod, 3.0f, false);
+        Mtx_Translate(&projection, -playerX * 0.45f, -1.85f, -1.5f, true);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, vbo_count);
+
+        if (slider > 0.0f) {
+            C3D_RenderTargetClear(targetRight, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
+            C3D_FrameDrawOn(targetRight);
+            C3D_BindProgram(&program);
+            Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(65.0f), C3D_AspectRatioTop, 0.1f, 180.0f, iod, 3.0f, false);
+            Mtx_Translate(&projection, -playerX * 0.45f, -1.85f, -1.5f, true);
+            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
+            C3D_DrawArrays(GPU_TRIANGLES, 0, vbo_count);
+        }
+
+        C3D_FrameEnd(0);
+    }
+
+    linearFree(vbo_data);
+    shaderProgramFree(&program);
+    DVLB_Free(vshader_dvlb);
+    C3D_Fini();
+    gfxExit();
+    return 0;
+}
